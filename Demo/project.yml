@@ -1,0 +1,26 @@
+name: DesignaryDemo
+options:
+  deploymentTarget: {iOS: "26.0"}
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    GENERATE_INFOPLIST_FILE: YES
+    INFOPLIST_KEY_UILaunchScreen_Generation: YES
+    INFOPLIST_KEY_CFBundleDisplayName: Designary
+    CODE_SIGNING_ALLOWED: NO
+packages:
+  Designary:
+    path: ..
+targets:
+  DesignaryDemo:
+    type: application
+    platform: iOS
+    sources: [Sources]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.designary.demo
+    dependencies:
+      - package: Designary
+        product: DesignaryGlow
+      - package: Designary
+        product: DesignaryMicButton
