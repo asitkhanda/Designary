@@ -55,10 +55,30 @@ The default glyph: an animated microphone (Kubai Icons, MIT). `KubaiMicGlyph(_ c
 
 ## Rules
 
-- Use the same `isListening` (or `progress`) as the glow beside it.
+- If you also use the Voice Visualiser, give both the same `isListening` (or `progress`). The button works without it.
 - Do not wrap the button in another glass effect or a background; the liquid and glass are drawn by the button.
 
-## Example 1: glow and button together
+## Example 1: button alone
+
+```swift
+import SwiftUI
+import DesignaryMicButton
+
+struct MicButtonOnlyScreen: View {
+    @State private var isListening = false
+
+    var body: some View {
+        ZStack {
+            Color(.systemBackground).ignoresSafeArea()
+            MicButton(palette: .red, level: 0, isListening: isListening, simulate: true) {
+                isListening.toggle()
+            }
+        }
+    }
+}
+```
+
+## Example 2: with the Voice Visualiser
 
 ```swift
 import SwiftUI
@@ -86,9 +106,29 @@ struct VoiceScreen: View {
 }
 ```
 
-## Example 2: real microphone, custom palette
+With a real microphone, reuse `VoiceInput` from [core.md](core.md#full-microphone-example) and pass `level: input.level` and the shared `input.trace`:
 
-See `MicrophoneScreen` and `VoiceInput` in [core.md](core.md#full-microphone-example). It uses `level: input.level` and the shared `input.trace`.
+```swift
+struct MicrophoneScreen: View {
+    @State private var input = VoiceInput()
+    @State private var isListening = false
+    private let palette = GlowPalette(base: 0x7B2FF7, accents: (0x5B1FD1, 0xA66BFF, 0xE056FD, 0x4D7CFF))
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Color(.systemBackground).ignoresSafeArea()
+            GlowBackdrop(palette: palette, trace: input.trace, isListening: isListening, height: 280)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .ignoresSafeArea(edges: .bottom)
+            MicButton(palette: palette, level: input.level, isListening: isListening) {
+                isListening.toggle()
+                if isListening { try? input.start() } else { input.stop() }
+            }
+            .padding(.bottom, 20)
+        }
+    }
+}
+```
 
 ## Example 3: manual progress and a custom glyph
 

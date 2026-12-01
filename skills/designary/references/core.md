@@ -63,7 +63,7 @@ func hz(_ x: [Float]) -> Double?
 ```
 
 - Always pass the real sample rate: `PitchDetector(sampleRate: format.sampleRate)`.
-- `window` defaults to 48 ms of samples, raised if needed so one period at `minHz` fits. Read it back as `detector.window`. `hz` returns `nil` for buffers shorter than that, so tap with a buffer size of 4096 or more.
+- `window` defaults to 48 ms of samples, raised if needed so one period at `minHz` fits. Read it back as `detector.window`. `hz` returns `nil` for buffers shorter than that, and the tap's `bufferSize` is only a hint, so keep a rolling window of the last `detector.window` samples (see `SampleWindow` below). Full guide: [docs/pitch-detection.md](../../../docs/pitch-detection.md).
 - Preconditions (the initialiser traps otherwise): `sampleRate > 0`, `minHz > 0`, `maxHz > minHz`, `maxHz < sampleRate / 4`.
 - Returns `nil` for silence, breath, hiss and consonants.
 
@@ -81,13 +81,28 @@ func hz(_ x: [Float]) -> Double?
 
 ## Full microphone example
 
-Create `VoiceInput` once and share its `trace` with the glow. Needs `NSMicrophoneUsageDescription`.
+Create `VoiceInput` once and share its `trace` with the glow. Needs `NSMicrophoneUsageDescription`. More on pitch: [docs/pitch-detection.md](../../../docs/pitch-detection.md).
 
 ```swift
 import AVFoundation
 import SwiftUI
 import DesignaryGlow
-import DesignaryMicButton
+
+/// Keeps the most recent samples, so a pitch can be found even when the system delivers small buffers.
+final class SampleWindow: @unchecked Sendable {
+    private var samples: [Float] = []
+    private let capacity: Int
+    private let lock = NSLock()
+
+    init(capacity: Int) { self.capacity = capacity }
+
+    func append(_ new: UnsafeBufferPointer<Float>) -> [Float] {
+        lock.lock(); defer { lock.unlock() }
+        samples.append(contentsOf: new)
+        if samples.count > capacity { samples.removeFirst(samples.count - capacity) }
+        return samples
+    }
+}
 
 @MainActor @Observable
 final class VoiceInput {
@@ -102,15 +117,17 @@ final class VoiceInput {
 
         let input = engine.inputNode
         let format = input.outputFormat(forBus: 0)
+        // Always the real sample rate: the detector works at any rate, but not at the wrong one.
         let detector = PitchDetector(sampleRate: format.sampleRate)
+        let recent = SampleWindow(capacity: detector.window)
         let trace = trace
-        // A buffer must hold at least `detector.window` samples (48 ms) for a pitch to be found; 4096 is comfortably more.
-        input.installTap(onBus: 0, bufferSize: 4096, format: format) { [weak self] buffer, _ in
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             guard let channel = buffer.floatChannelData?[0] else { return }
-            let samples = Array(UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength)))
-            let rms = (samples.reduce(0) { $0 + $1 * $1 } / Float(max(1, samples.count))).squareRoot()
+            let fresh = UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))
+            let rms = (fresh.reduce(0) { $0 + $1 * $1 } / Float(max(1, fresh.count))).squareRoot()
             let level = min(1, Double(rms) * 8)
-            trace.push(level: level, hz: detector.hz(samples), at: CACurrentMediaTime())
+            // `hz` returns nil until `recent` holds a full window (48 ms), then whenever the sound is not clearly voiced.
+            trace.push(level: level, hz: detector.hz(recent.append(fresh)), at: CACurrentMediaTime())
             Task { @MainActor in self?.level = level }
         }
         try engine.start()
@@ -124,7 +141,7 @@ final class VoiceInput {
     }
 }
 
-struct MicrophoneScreen: View {
+struct VisualiserMicrophoneScreen: View {
     @State private var input = VoiceInput()
     @State private var isListening = false
     private let palette = GlowPalette(base: 0x7B2FF7, accents: (0x5B1FD1, 0xA66BFF, 0xE056FD, 0x4D7CFF))
@@ -135,11 +152,12 @@ struct MicrophoneScreen: View {
             GlowBackdrop(palette: palette, trace: input.trace, isListening: isListening, height: 280)
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
                 .ignoresSafeArea(edges: .bottom)
-            MicButton(palette: palette, level: input.level, isListening: isListening) {
+            Button(isListening ? "Stop" : "Listen") {
                 isListening.toggle()
                 if isListening { try? input.start() } else { input.stop() }
             }
-            .padding(.bottom, 20)
+            .buttonStyle(.borderedProminent)
+            .padding(.bottom, 40)
         }
     }
 }

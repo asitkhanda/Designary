@@ -22,7 +22,7 @@ init(palette: GlowPalette, trace: VoiceTrace, progress: Double, height: CGFloat,
 | `trace` | required | The `VoiceTrace` it draws. Keep one in `@State` and push to it |
 | `isListening` / `progress` | required | Use one form or the other |
 | `height` | required | Height of the glow's frame. Bottom strip: about 280 (or 30% of screen height, at least 200). Side panel: the full panel height |
-| `anchor` | `.default` | Where the button sits (below) |
+| `anchor` | `.default` | Where your main control sits (below) |
 | `vertical` | `false` | Side-panel layout. **Wide layouts only (iPad landscape), never phones** |
 | `waveLeading` | `true` | Side panel: wave on the leading edge, i.e. the panel is on the trailing side |
 | `simulate` | `false` | Pushes a made-up voice into `trace` every frame. For demos and previews |
@@ -31,14 +31,14 @@ init(palette: GlowPalette, trace: VoiceTrace, progress: Double, height: CGFloat,
 
 ```swift
 struct GlowAnchor: Equatable, Sendable {
-    var centerFromBottom: CGFloat   // distance from the bottom edge to the middle of the button
+    var centerFromBottom: CGFloat   // distance from the bottom edge to the middle of your control
     var horizontal: Double          // 0 leading ... 1 trailing; bottom strip only
     init(centerFromBottom: CGFloat = 96, horizontal: Double = 0.5)
     static let `default`: GlowAnchor
 }
 ```
 
-The default (96) suits a phone with a home indicator: 34 pt inset + 20 pt padding + 42 pt (half of the 84 pt button). With different padding, use `GlowAnchor(centerFromBottom: bottomPadding + 42)` where `bottomPadding` includes the safe-area inset the button sits above. In a side panel `centerFromBottom` also sets where along the panel the core sits; `horizontal` is ignored.
+The default (96) suits an 84 pt control on a phone with a home indicator: 34 pt inset + 20 pt padding + 42 pt (half the control). With a different control or padding, use `GlowAnchor(centerFromBottom: distanceFromBottomToControlCentre)`. In a side panel `centerFromBottom` also sets where along the panel the core sits; `horizontal` is ignored.
 
 ## Placement
 
@@ -50,7 +50,7 @@ GlowBackdrop(palette: palette, trace: trace, isListening: isListening, height: 2
     .ignoresSafeArea(edges: .bottom)
 ```
 
-Side panel: a fixed width (220 in the demo), full height, ignoring all safe areas, with `vertical: true`, `anchor` matching the button, and the button inside the panel. See example 3.
+Side panel: a fixed width (220 in the demo), full height, ignoring all safe areas, with `vertical: true`, `anchor` matching your control. See example 3.
 
 ## Behaviour to know
 
@@ -83,15 +83,98 @@ struct GlowOnlyScreen: View {
 }
 ```
 
-## Example 2: manual progress
+## Example 2: real microphone, custom palette
 
-`progress` with the mic button and a custom glyph is in [mic-button.md](mic-button.md) (example 3). To drive only the glow: `GlowBackdrop(palette: .orange, trace: trace, progress: progress, height: 280, simulate: progress > 0)` and animate `progress` from 0 to 1 over `Motion.timeline` seconds with `.linear`.
+Needs `NSMicrophoneUsageDescription`. `VoiceInput` and `SampleWindow` are explained in [core.md](core.md#full-microphone-example) and [docs/pitch-detection.md](../../../docs/pitch-detection.md).
+
+```swift
+import AVFoundation
+import SwiftUI
+import DesignaryGlow
+
+/// Keeps the most recent samples, so a pitch can be found even when the system delivers small buffers.
+final class SampleWindow: @unchecked Sendable {
+    private var samples: [Float] = []
+    private let capacity: Int
+    private let lock = NSLock()
+
+    init(capacity: Int) { self.capacity = capacity }
+
+    func append(_ new: UnsafeBufferPointer<Float>) -> [Float] {
+        lock.lock(); defer { lock.unlock() }
+        samples.append(contentsOf: new)
+        if samples.count > capacity { samples.removeFirst(samples.count - capacity) }
+        return samples
+    }
+}
+
+@MainActor @Observable
+final class VoiceInput {
+    let trace = VoiceTrace()
+    private(set) var level = 0.0
+    private let engine = AVAudioEngine()
+
+    func start() throws {
+        let session = AVAudioSession.sharedInstance()
+        try session.setCategory(.record, mode: .measurement)
+        try session.setActive(true)
+
+        let input = engine.inputNode
+        let format = input.outputFormat(forBus: 0)
+        // Always the real sample rate: the detector works at any rate, but not at the wrong one.
+        let detector = PitchDetector(sampleRate: format.sampleRate)
+        let recent = SampleWindow(capacity: detector.window)
+        let trace = trace
+        input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+            guard let channel = buffer.floatChannelData?[0] else { return }
+            let fresh = UnsafeBufferPointer(start: channel, count: Int(buffer.frameLength))
+            let rms = (fresh.reduce(0) { $0 + $1 * $1 } / Float(max(1, fresh.count))).squareRoot()
+            let level = min(1, Double(rms) * 8)
+            // `hz` returns nil until `recent` holds a full window (48 ms), then whenever the sound is not clearly voiced.
+            trace.push(level: level, hz: detector.hz(recent.append(fresh)), at: CACurrentMediaTime())
+            Task { @MainActor in self?.level = level }
+        }
+        try engine.start()
+    }
+
+    func stop() {
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        trace.reset()
+        level = 0
+    }
+}
+
+struct VisualiserMicrophoneScreen: View {
+    @State private var input = VoiceInput()
+    @State private var isListening = false
+    private let palette = GlowPalette(base: 0x7B2FF7, accents: (0x5B1FD1, 0xA66BFF, 0xE056FD, 0x4D7CFF))
+
+    var body: some View {
+        ZStack(alignment: .bottom) {
+            Color(.systemBackground).ignoresSafeArea()
+            GlowBackdrop(palette: palette, trace: input.trace, isListening: isListening, height: 280)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+                .ignoresSafeArea(edges: .bottom)
+            Button(isListening ? "Stop" : "Listen") {
+                isListening.toggle()
+                if isListening { try? input.start() } else { input.stop() }
+            }
+            .buttonStyle(.borderedProminent)
+            .padding(.bottom, 40)
+        }
+    }
+}
+```
 
 ## Example 3: side panel (wide layouts only)
 
 ```swift
+import SwiftUI
+import DesignaryGlow
+
 /// For a wide layout such as an iPad held sideways. Not for phones.
-struct SidePanelScreen: View {
+struct VisualiserSidePanelScreen: View {
     @State private var trace = VoiceTrace()
     @State private var isListening = false
     private let palette = GlowPalette.berry
@@ -109,11 +192,10 @@ struct SidePanelScreen: View {
                         .frame(width: 220)
                         .frame(maxHeight: .infinity, alignment: .bottom)
                         .ignoresSafeArea()
-                    MicButton(palette: palette, level: 0, isListening: isListening, simulate: true) {
-                        isListening.toggle()
-                    }
-                    .padding(.bottom, pad)
-                    .padding(.trailing, 52)
+                    Button(isListening ? "Stop" : "Listen") { isListening.toggle() }
+                        .buttonStyle(.borderedProminent)
+                        .padding(.bottom, pad)
+                        .padding(.trailing, 72)
                 }
             }
         }
@@ -121,4 +203,6 @@ struct SidePanelScreen: View {
 }
 ```
 
-(This example also imports `DesignaryMicButton` for the button.)
+## Manual progress
+
+To drive the glow yourself: `GlowBackdrop(palette: .orange, trace: trace, progress: progress, height: 280, simulate: progress > 0)` and animate `progress` from 0 to 1 linearly over `Motion.timeline` (1.3 s).
